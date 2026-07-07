@@ -1,0 +1,369 @@
+{
+  "name": "ML Model Drift Guardian with $ Impact Scoring",
+  "nodes": [
+    {
+      "id": "1",
+      "name": "Daily Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 300],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 24
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "2",
+      "name": "Read Prediction Log",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [260, 300],
+      "parameters": {
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "PUT_YOUR_GOOGLE_SHEET_ID_HERE"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": "Predictions"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "id": "3",
+      "name": "Calculate Drift & Cost Impact",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [520, 300],
+      "parameters": {
+        "jsCode": "// ---- LEARNING NOTE ----\n// This node is the \"brain\" of the project. It does two jobs:\n// 1. Detects drift by comparing recent model error (MAE) vs a baseline period\n// 2. Translates that drift into an estimated dollar cost, so a non-technical\n//    stakeholder instantly understands severity without needing to know what MAE is.\n\nconst rows = $input.all().map(item => item.json);\n\nconst now = new Date();\nconst sevenDaysAgo = new Date(now - 7 * 24 * 60 * 60 * 1000);\nconst fourteenDaysAgo = new Date(now - 14 * 24 * 60 * 60 * 1000);\n\nconst recent = rows.filter(r => new Date(r.date) >= sevenDaysAgo);\nconst baseline = rows.filter(r => new Date(r.date) >= fourteenDaysAgo && new Date(r.date) < sevenDaysAgo);\n\nfunction mae(arr) {\n  if (!arr.length) return 0;\n  const sum = arr.reduce((acc, r) => acc + Math.abs(Number(r.predicted) - Number(r.actual)), 0);\n  return sum / arr.length;\n}\n\nconst recentMAE = mae(recent);\nconst baselineMAE = mae(baseline);\n\nconst driftPct = baselineMAE === 0 ? 0 : ((recentMAE - baselineMAE) / baselineMAE) * 100;\n\n// Configurable business assumption: cost per unit of prediction error.\n// e.g. for a demand forecasting model, this might be cost of overstock/understock per unit.\n// Pull it from the sheet if present, otherwise use a sane default.\nconst costPerUnitError = Number(rows[0]?.unit_cost_of_error || 15);\nconst volume = recent.length;\n\nconst weeklyCostImpact = Math.max(0, (recentMAE - baselineMAE)) * costPerUnitError * volume;\n\nlet severity = 'low';\nif (driftPct > 15 && weeklyCostImpact > 500) severity = 'high';\nelse if (driftPct > 8) severity = 'medium';\n\nreturn [{\n  json: {\n    date_checked: now.toISOString(),\n    baseline_mae: Number(baselineMAE.toFixed(2)),\n    recent_mae: Number(recentMAE.toFixed(2)),\n    drift_pct: Number(driftPct.toFixed(2)),\n    weekly_cost_impact_usd: Number(weeklyCostImpact.toFixed(2)),\n    severity,\n    sample_size: volume\n  }\n}];\n"
+      }
+    },
+    {
+      "id": "4",
+      "name": "Route by Severity",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [780, 300],
+      "parameters": {
+        "mode": "rules",
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.severity }}",
+                    "rightValue": "high",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "high"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.severity }}",
+                    "rightValue": "medium",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "medium"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.severity }}",
+                    "rightValue": "low",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "low"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "5",
+      "name": "Slack - Approve Retrain (High)",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1040, 140],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendAndWait",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "PUT_YOUR_CHANNEL_ID"
+        },
+        "message": "=🚨 *HIGH DRIFT DETECTED*\\n\\nDrift: {{ $json.drift_pct }}%\\nEstimated weekly cost impact: ${{ $json.weekly_cost_impact_usd }}\\nSample size: {{ $json.sample_size }}\\n\\nApprove to trigger model retraining?",
+        "approvalOptions": {
+          "values": {
+            "approveLabel": "Approve Retrain",
+            "disapproveLabel": "Reject"
+          }
+        }
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "id": "6",
+      "name": "Trigger Retrain Job",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1300, 60],
+      "parameters": {
+        "method": "POST",
+        "url": "https://your-ml-pipeline.example.com/retrain",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "reason",
+              "value": "=drift_detected:{{ $json.drift_pct }}pct"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "7",
+      "name": "Log: Retrained",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1560, 60],
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "PUT_YOUR_GOOGLE_SHEET_ID_HERE"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": "Drift_Log"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "id": "8",
+      "name": "Log: Rejected",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1300, 220],
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "PUT_YOUR_GOOGLE_SHEET_ID_HERE"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": "Drift_Log"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "id": "9",
+      "name": "Slack - Medium Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1040, 380],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "PUT_YOUR_CHANNEL_ID"
+        },
+        "text": "=⚠️ Medium drift detected: {{ $json.drift_pct }}% (est. cost impact: ${{ $json.weekly_cost_impact_usd }}). No action taken automatically — worth a look."
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "id": "10",
+      "name": "Log: Medium Alert Sent",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1300, 380],
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "PUT_YOUR_GOOGLE_SHEET_ID_HERE"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": "Drift_Log"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "id": "11",
+      "name": "Log: No Action",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1040, 520],
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "PUT_YOUR_GOOGLE_SHEET_ID_HERE"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": "Drift_Log"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "",
+          "name": "Google Sheets account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily Trigger": {
+      "main": [[{ "node": "Read Prediction Log", "type": "main", "index": 0 }]]
+    },
+    "Read Prediction Log": {
+      "main": [[{ "node": "Calculate Drift & Cost Impact", "type": "main", "index": 0 }]]
+    },
+    "Calculate Drift & Cost Impact": {
+      "main": [[{ "node": "Route by Severity", "type": "main", "index": 0 }]]
+    },
+    "Route by Severity": {
+      "main": [
+        [{ "node": "Slack - Approve Retrain (High)", "type": "main", "index": 0 }],
+        [{ "node": "Slack - Medium Alert", "type": "main", "index": 0 }],
+        [{ "node": "Log: No Action", "type": "main", "index": 0 }]
+      ]
+    },
+    "Slack - Approve Retrain (High)": {
+      "main": [
+        [{ "node": "Trigger Retrain Job", "type": "main", "index": 0 }],
+        [{ "node": "Log: Rejected", "type": "main", "index": 0 }]
+      ]
+    },
+    "Trigger Retrain Job": {
+      "main": [[{ "node": "Log: Retrained", "type": "main", "index": 0 }]]
+    },
+    "Slack - Medium Alert": {
+      "main": [[{ "node": "Log: Medium Alert Sent", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
